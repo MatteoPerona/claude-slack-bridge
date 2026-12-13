@@ -10,7 +10,7 @@ import { readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
 import { z } from 'zod'
-import { accept, chunk, formatPermission, parseEnv, parseVerdict, shouldTakeBridge, stillOwner, threadOf, type Config, type SlackMessage } from './lib.ts'
+import { accept, chunk, formatPermission, mayHoldBridge, parseEnv, parseVerdict, shouldTakeBridge, threadOf, type Config, type SlackMessage } from './lib.ts'
 
 const log = (msg: string) => process.stderr.write(`slack-bridge: ${msg}\n`)
 
@@ -53,7 +53,7 @@ const slack = new App({ token: SLACK_BOT_TOKEN, appToken: SLACK_APP_TOKEN, socke
 let lastThread: string | undefined
 
 // False while another session holds the bridge: from the start for a passive copy, or
-// once a takeover replaces us in the lock (see shouldTakeBridge and stillOwner in lib.ts).
+// while a takeover has our place in the lock (see shouldTakeBridge and mayHoldBridge in lib.ts).
 let active = true
 const readLock = () => {
   try {
@@ -62,6 +62,8 @@ const readLock = () => {
     return null
   }
 }
+const writeLock = () => writeFileSync(LOCK_FILE, `${process.pid}\n`, { mode: 0o600 })
+const ownsLock = () => readLock()?.trim() === String(process.pid)
 const pidAlive = (pid: number) => {
   try {
     process.kill(pid, 0) // signal 0 only checks that the process exists
@@ -73,7 +75,7 @@ const pidAlive = (pid: number) => {
 
 // --- MCP server ----------------------------------------------------------------------
 const mcp = new Server(
-  { name: 'slack-bridge', version: '0.1.1' },
+  { name: 'slack-bridge', version: '0.1.2' },
   {
     capabilities: {
       experimental: { 'claude/channel': {}, 'claude/channel/permission': {} },
@@ -198,47 +200,61 @@ slack.message(async ({ message }) => {
 })
 
 // --- Start ---------------------------------------------------------------------------
-await mcp.connect(new StdioServerTransport())
-
-// Slack hands each event to only one open connection, so a copy that does not own the
-// bridge must not open one at all. It stays passive for its lifetime; the process stays
-// alive because Claude Code keeps its MCP server.
-if (shouldTakeBridge(readLock(), TAKEOVER, pidAlive)) {
-  try {
-    await slack.start()
-    const auth = await slack.client.auth.test()
-    cfg.botUserId = auth.user_id
-    log(`connected as ${auth.user}; listening to ${cfg.owner} in ${cfg.channel}`)
-  } catch (err) {
-    log(`slack start failed: ${err}`)
-    process.exit(1)
-  }
-
-  // Take the lock, then step down if a takeover replaces us: close the Slack connection
-  // and go passive.
-  writeFileSync(LOCK_FILE, `${process.pid}\n`, { mode: 0o600 })
-  const watch = setInterval(async () => {
-    if (stillOwner(readLock(), process.pid)) return
-    active = false
-    clearInterval(watch)
-    log('another session took over the bridge; closing the Slack connection')
-    await slack.stop().catch((err) => log(`slack stop failed: ${err}`))
-  }, 2000)
-} else {
-  active = false
-  log(`a live session holds the bridge (lock pid ${readLock()?.trim()}); staying off Slack. Set SLACK_BRIDGE_TAKEOVER=1 to take over.`)
-}
-
-const releaseLock = () => {
-  if (readLock()?.trim() === String(process.pid)) {
+// The ways out come first. `claude mcp list` starts every server and ends it right after
+// the handshake; a copy that missed that would go on to connect and take the bridge.
+process.on('exit', () => {
+  if (ownsLock()) {
     try {
       unlinkSync(LOCK_FILE)
     } catch {}
   }
-}
-process.on('exit', releaseLock)
+})
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   process.on(sig, () => process.exit(0))
 }
 // Claude Code closes stdin when the session ends.
 process.stdin.on('end', () => process.exit(0))
+
+await mcp.connect(new StdioServerTransport())
+
+// Open the Slack connection, then put our PID in the lock.
+const takeBridge = async () => {
+  await slack.start()
+  const auth = await slack.client.auth.test()
+  cfg.botUserId = auth.user_id
+  writeLock()
+  active = true
+  log(`connected as ${auth.user}; listening to ${cfg.owner} in ${cfg.channel}`)
+}
+
+// Slack hands each event to only one open connection, so a copy that does not own the
+// bridge must not open one at all. It stays passive for its lifetime; the process stays
+// alive because Claude Code keeps its MCP server.
+if (shouldTakeBridge(readLock(), TAKEOVER, pidAlive)) {
+  await takeBridge().catch((err) => {
+    log(`slack start failed: ${err}`)
+    process.exit(1)
+  })
+} else {
+  active = false
+  log(`a live session holds the bridge (lock pid ${readLock()?.trim()}); staying off Slack. Set SLACK_BRIDGE_TAKEOVER=1 to take over.`)
+}
+
+// Watch the lock while we hold the bridge: step down when a live session takes over, and
+// put our PID back if the lock is lost. A copy started with takeover is the always-on
+// bridge, so it keeps watching after it steps down and takes the bridge back once the
+// session that replaced it is gone.
+while (active || TAKEOVER) {
+  await Bun.sleep(2000)
+  if (!mayHoldBridge(readLock(), process.pid, pidAlive)) {
+    if (!active) continue
+    active = false
+    log('another session took over the bridge; closing the Slack connection')
+    await slack.stop().catch((err) => log(`slack stop failed: ${err}`))
+  } else if (!active) {
+    log('the bridge is free again; taking it back')
+    await takeBridge().catch((err) => log(`slack start failed: ${err}`))
+  } else if (!ownsLock()) {
+    writeLock()
+  }
+}
