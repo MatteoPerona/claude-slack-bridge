@@ -105,12 +105,17 @@ export function shouldTakeBridge(
   return !(owner > 0) || !alive(owner) // no valid PID, or a stale lock
 }
 
-// The owner keeps listening only while the lock still names it; a takeover replaces the
-// PID. Unreadable or empty content counts as "still ours", so a missing file never
-// silences the only running bridge.
-export function stillOwner(lockContent: string | null, pid: number): boolean {
+// A running instance may hold the bridge while the lock names it or names no live
+// instance. So the owner steps down only for a live takeover, an instance that stepped
+// down can take the bridge back once the one that replaced it is gone, and a missing
+// lock never silences the only running bridge.
+export function mayHoldBridge(
+  lockContent: string | null,
+  pid: number,
+  alive: (pid: number) => boolean,
+): boolean {
   const owner = Number.parseInt((lockContent ?? '').trim(), 10)
-  return !Number.isFinite(owner) || owner === pid
+  return owner === pid || shouldTakeBridge(lockContent, false, alive)
 }
 
 // Parse KEY=value lines from the .env file. Real environment wins over the file.

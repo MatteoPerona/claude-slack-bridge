@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { accept, chunk, formatPermission, parseEnv, parseVerdict, shouldTakeBridge, stillOwner, threadOf } from '../lib.ts'
+import { accept, chunk, formatPermission, parseEnv, parseVerdict, mayHoldBridge, shouldTakeBridge, threadOf } from '../lib.ts'
 
 const cfg = { owner: 'UOWNER', channel: 'CBRIDGE', botUserId: 'UBOT' }
 const msg = { user: 'UOWNER', channel: 'CBRIDGE', ts: '1.1', text: 'hi' }
@@ -77,12 +77,17 @@ describe('shouldTakeBridge', () => {
   })
 })
 
-describe('stillOwner', () => {
-  test('lock names us', () => expect(stillOwner('123\n', 123)).toBe(true))
-  test('another session took over', () => expect(stillOwner('456', 123)).toBe(false))
+describe('mayHoldBridge', () => {
+  const alive = (pid: number) => pid === 456 // 456 is the only running process
+  test('lock names us', () => expect(mayHoldBridge('123\n', 123, alive)).toBe(true))
+  test('a live session took over', () => expect(mayHoldBridge('456', 123, alive)).toBe(false))
+  test('the session that took over is gone', () => {
+    expect(mayHoldBridge('789', 123, alive)).toBe(true) // killed, its PID left in the lock
+    expect(mayHoldBridge(null, 123, alive)).toBe(true) // exited and removed the lock
+  })
   test('missing or garbled lock keeps the current bridge', () => {
-    expect(stillOwner(null, 123)).toBe(true)
-    expect(stillOwner('', 123)).toBe(true)
+    expect(mayHoldBridge('', 123, alive)).toBe(true)
+    expect(mayHoldBridge('not a pid', 123, alive)).toBe(true)
   })
 })
 

@@ -67,13 +67,17 @@ Run the tests with `bun test`.
 | `SLACK_CHANNELS` | Channel ID the bridge uses (first entry used) |
 | `SLACK_OWNER_APPS` | Optional, comma-separated app IDs allowed to post as the owner |
 | `SLACK_STATE_DIR` | Optional, defaults to `~/.claude/channels/slack` (holds `.env` and the lock file) |
-| `SLACK_BRIDGE_TAKEOVER` | Optional. `1` makes this session take the bridge from a live one (see [Single instance](#single-instance)). Read from the real environment only |
+| `SLACK_BRIDGE_TAKEOVER` | Optional. `1` makes this session take the bridge from a live one, and take it back after losing it (see [Single instance](#single-instance)). Read from the real environment only |
 
 ### Single instance
 
 The session that connects to Slack writes its PID to `slack-bridge.lock` in the state directory. A session that starts while that PID is alive stays passive: it logs one line, never opens a Slack connection, and its tools return an error. So opening another session in a folder where the plugin is enabled does not disturb the one already listening. A passive session stays passive for its lifetime, even after the owner exits; restart it to connect.
 
-To replace a live session on purpose, start the new one with `SLACK_BRIDGE_TAKEOVER=1` in its environment (`SLACK_BRIDGE_TAKEOVER=1 claude ...`). The old one notices within about 2 seconds, closes its Slack connection, and goes passive. An always-on launcher should set it, so a restart always gets Slack back. Do not put the variable in `.env`: that file is shared by every session, so it is ignored there. Anything that session launches inherits the variable, so a `claude` it starts where the plugin is enabled takes over as well.
+To replace a live session on purpose, start the new one with `SLACK_BRIDGE_TAKEOVER=1` in its environment (`SLACK_BRIDGE_TAKEOVER=1 claude ...`). The old one notices within about 2 seconds and closes its Slack connection. An always-on launcher should set it, so a restart always gets Slack back. Do not put the variable in `.env`: that file is shared by every session, so it is ignored there.
+
+A session started with the variable is treated as the always-on one. If another session takes the bridge from it, it keeps watching the lock and reconnects within about 2 seconds of that session exiting. A session started without the variable does not: once replaced, it stays passive.
+
+Anything the always-on session launches inherits the variable, so a `claude` it starts where the plugin is enabled takes over as well, and holds Slack until it exits. A copy that Claude Code starts only to check the server (`claude mcp list`) is ended right after the handshake. It exits at once, before its Slack connection is up; if it ever did get the lock, the always-on session would take the bridge back as above.
 
 ### Finding the IDs
 
